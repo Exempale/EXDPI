@@ -1,4 +1,4 @@
-__version__ = "3.2.2"
+__version__ = "3.3.0"
 APP_NAME = "EXDPI"
 APP_INTERNAL_NAME = "EXDPI"
 GITHUB_REPO = "Exempale/EXDPI"

@@ -1,10 +1,11 @@
-"""Запуск zapret (winws.exe) с парсингом стратегии из .bat-файла."""
+"""Запуск zapret (winws.exe / winws2.exe) с парсингом стратегии из .bat-файла."""
 from __future__ import annotations
 
 import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,37 +26,42 @@ elif sys.platform != "win32":
 
 
 def _kill_orphan_winws() -> int:
-    """Убить чужие/осиротевшие winws.exe перед запуском нашего.
+    """Убить чужие/осиротевшие winws.exe/winws2.exe перед запуском нашего.
 
-    winws.exe ставит WinDivert-фильтр на сетевом уровне. Два процесса
+    winws ставит WinDivert-фильтр на сетевом уровне. Два процесса
     одновременно с одинаковым фильтром = моментальный rc=1 ("filter handle
     in use"). Прошлый процесс (например, после краша или нескольких запусков
     EXDPI подряд) держит фильтр и не даёт стартовать новому.
+
+    Ядер два: winws.exe (zapret 1.x, облачные стратегии) и winws2.exe
+    (zapret 2.x, встроенные стратегии 2.0.0) — убиваем оба, чтобы любой
+    осиротевший экземпляр не держал фильтр.
     """
     if sys.platform != "win32":
         return 0
     killed = 0
-    try:
-        CREATE_NO_WINDOW = 0x08000000
-        result = subprocess.run(
-            ["taskkill", "/F", "/IM", "winws.exe"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            creationflags=CREATE_NO_WINDOW,
-            timeout=5,
-        )
-        if result.returncode == 0:
-            out = result.stdout.decode("cp866", errors="replace")
-            killed = out.count("PID")
-            log.info("killed orphan winws.exe (%d)", killed)
-    except Exception:
-        log.exception("kill orphan winws failed")
+    CREATE_NO_WINDOW = 0x08000000
+    for image in ("winws.exe", "winws2.exe"):
+        try:
+            result = subprocess.run(
+                ["taskkill", "/F", "/IM", image],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+                timeout=5,
+            )
+            if result.returncode == 0:
+                out = result.stdout.decode("cp866", errors="replace")
+                killed += out.count("PID")
+                log.info("killed orphan %s (%d)", image, out.count("PID"))
+        except Exception:
+            log.exception("kill orphan %s failed", image)
     return killed
 
 
 _START_RE = re.compile(
-    r'start\s+"[^"]*"\s+/min\s+"%BIN%winws\.exe"\s+(?P<args>.*?)(?=^\s*(?:@|echo|cd|set|goto|:[A-Za-z]|\Z))',
+    r'start\s+"[^"]*"\s+/min\s+"%BIN%(?P<exe>winws2?\.exe)"\s+(?P<args>.*?)(?=^\s*(?:@|echo|cd|set|goto|:[A-Za-z]|\Z))',
     re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 
@@ -127,11 +133,43 @@ def list_strategies() -> List[str]:
     return items or ["general.bat"]
 
 
+# Дефолты %YoutubeWSOptions% / %YoutubeWSProfile% — зеркало :youtube_ws_status
+# из service.bat 2.0.0 в режиме по умолчанию (ws-disorder, utils/youtube_ws.enabled
+# отсутствует). %LUA% внутри подставляется общим механизмом ниже.
+_YOUTUBE_WS_OPTIONS_DEFAULT = (
+    "--wf-tcp-empty=1 --ipcache-hostname=1 "
+    '--lua-init=@"%LUA%wssize-compensate.lua" '
+    '--lua-init=@"%LUA%wssize-retry.lua"'
+)
+_YOUTUBE_WS_PROFILE_DEFAULT = (
+    "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com "
+    "--payload=all --in-range=-s1 --lua-desync=wssize_first_retry "
+    "--lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 "
+    "--payload=tls_client_hello --lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero --new"
+)
+
+
+def _strategy_exe(text: str) -> str:
+    """Какое ядро требует стратегия: 'winws2.exe' (zapret 2.x) или 'winws.exe'."""
+    m = _START_RE.search(text)
+    exe = (m.group("exe").lower() if m else "") or "winws.exe"
+    return "winws2.exe" if "2" in exe else "winws.exe"
+
+
+def strategy_exe_name(bat_name: str) -> str:
+    """Имя winws-бинарника для стратегии (для выбора ядра в runner'е)."""
+    bat_path = resolve_strategy_file(bat_name)
+    if not bat_path.exists():
+        return "winws.exe"
+    return _strategy_exe(bat_path.read_text(encoding="utf-8", errors="replace"))
+
+
 def parse_strategy(bat_name: str, game_mode: str = "normal") -> List[str]:
     """Извлечь аргументы winws.exe из .bat-стратегии.
 
-    Подставляет %BIN% / %LISTS% / GameFilter*. Возвращает уже готовый
-    argv-список без самого winws.exe.
+    Подставляет %BIN% / %LISTS% / %LUA% / GameFilter* / YoutubeWS*. Возвращает
+    уже готовый argv-список без самого winws.exe. Ядро, которому адресованы
+    аргументы, определяет strategy_exe_name().
 
     ``game_mode``:
         * "normal" — GameFilter=12 (как при выключенном фильтре в оригинальном
@@ -167,12 +205,20 @@ def parse_strategy(bat_name: str, game_mode: str = "normal") -> List[str]:
     args_text = args_text.replace("%GameFilterUDP%", game_ports)
     args_text = args_text.replace("%GameFilter%", game_ports)
 
+    # Youtube WS (только стратегии winws2): дефолт service.bat = ws-disorder.
+    args_text = args_text.replace("%YoutubeWSOptions%", _YOUTUBE_WS_OPTIONS_DEFAULT)
+    args_text = args_text.replace("%YoutubeWSProfile%", _YOUTUBE_WS_PROFILE_DEFAULT)
+
+    # %LUA% последним — он может появиться внутри YoutubeWS-дефолтов.
+    lua_dir = str(paths.zapret_lua()) + os.sep
+    args_text = args_text.replace("%LUA%", lua_dir)
+
     # posix=True корректно разбирает кавычки внутри аргументов вида
     # --hostlist="/path/file.txt"
     args = shlex.split(args_text, posix=True)
     args = [a.strip() for a in args if a.strip()]
 
-    # ── фикс Roblox в гейминг-режиме ────────────────────────────────
+    # ── фикс Roblox в гейминг-режиме (ядро 1.x) ─────────────────────
     # Roblox держит игровое соединение по UDP на высоких портах
     # (49152-65535, RakNet/ENet). В стоковых стратегиях единственная секция
     # для этих портов фильтруется по ipset-all.txt, который у нас пустой
@@ -181,7 +227,10 @@ def parse_strategy(bat_name: str, game_mode: str = "normal") -> List[str]:
     # Добавляем отдельный профиль для игрового UDP БЕЗ привязки к ipset,
     # чтобы фейки уходили на любые сервера Roblox. Только в гейминг-режиме —
     # в обычном высокие порты не дивертятся (--wf-udp их не ловит).
-    if game_mode == "gaming":
+    # На ядре 2.x (winws2) вместо этого восстанавливается игровой
+    # ipset-all.txt из бэкапа апстрима (см. _prepare_ipset) — стоковые
+    # lua-desync-профили покрывают игровой трафик через --ipset.
+    if game_mode == "gaming" and _strategy_exe(text) == "winws.exe":
         args.extend(_roblox_udp_fix_args())
 
     return args
@@ -214,6 +263,32 @@ _USER_LISTS_DEFAULTS = {
 }
 
 USER_HOSTLIST_FILE = "list-general-user.txt"
+
+# Содержимое-плейсхолдер ipset-all.txt (тестовый диапазон TEST-NET-3, как в
+# апстриме): в normal-режиме игровой профиль стратегии не матчит ни один хост.
+_IPSET_PLACEHOLDER = "203.0.113.113/32\n"
+
+
+def _prepare_ipset(game_mode: str) -> None:
+    """Подготовить ipset-all.txt под игровой/обычный режим.
+
+    В апстриме ipset-all.txt — это список IP игровых серверов, который
+    service.bat заполняет (или откатывает в плейсхолдер) по режиму GameFilter.
+    Полный список поставляется рядом как ipset-all.txt.backup. В гейминг-режиме
+    восстанавливаем его — тогда игровые профили стратегий (и Roblox на ядре
+    2.x) покрываются штатным образом; в обычном возвращаем плейсхолдер.
+    """
+    lists_dir = paths.zapret_lists()
+    target = lists_dir / "ipset-all.txt"
+    try:
+        if game_mode == "gaming":
+            backup = lists_dir / "ipset-all.txt.backup"
+            if backup.is_file():
+                shutil.copyfile(backup, target)
+        else:
+            target.write_text(_IPSET_PLACEHOLDER, encoding="utf-8")
+    except Exception:
+        log.exception("failed to prepare ipset-all.txt (game_mode=%s)", game_mode)
 
 
 def ensure_user_lists() -> None:
@@ -349,14 +424,16 @@ class _WinZapretRunner:
             _kill_orphan_winws()
 
             ensure_user_lists()
+            _prepare_ipset(game_mode)
             if custom_domains is not None:
                 n = write_user_hostlist(custom_domains)
                 log.info("user hostlist: %d domains", n)
             log.info("zapret game_mode=%s", game_mode)
             args = parse_strategy(strategy, game_mode=game_mode)
-            winws = paths.zapret_bin() / "winws.exe"
+            exe = strategy_exe_name(strategy)
+            winws = paths.zapret_bin() / exe
             if not winws.exists():
-                raise RuntimeError(f"winws.exe не найден: {winws}")
+                raise RuntimeError(f"{exe} не найден: {winws}")
 
             cmd = [str(winws), *args]
             log.info("zapret start: %s (game_mode=%s)", strategy, game_mode)

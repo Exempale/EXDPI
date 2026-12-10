@@ -36,6 +36,11 @@ def zapret_lists() -> Path:
     return zapret_root() / "lists"
 
 
+def zapret_lua() -> Path:
+    """Lua-скрипты zapret 2.x (--lua-init / --lua-desync), resources/zapret/lua."""
+    return zapret_root() / "lua"
+
+
 def service_bat() -> Path:
     """Путь к service.bat zapret (диспетчер/меню оригинального zapret)."""
     return zapret_root() / "service.bat"
